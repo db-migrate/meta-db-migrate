@@ -1,3 +1,39 @@
+## 0.8.0 (2026-12-12)
+
+What db-migrate-cockroachdb 5.12.0 changed, followed; the ABI stays 2.
+
+### Features
+
+* **cockroachdb:** `db->setTableOptions(table, {expire, expireAfter,
+  ttlJobCron})` on v1 and v2 migrations, node's: the row TTL set or reset
+  on a table that is there, null resetting one; with nothing left that
+  expires rows the TTL is turned off as a whole, asked of the table
+* **cockroachdb:** `expire` is a column's name, quoted as node quotes it,
+  or `{raw: "..."}` for an expression, in createTable as well
+* **v2:** setTableOptions is learned as node records it - the options the
+  table had, null for those it did not - and undone from the state either
+  tool wrote; a renamed table keeps its options, a dropped one takes them
+  into its record and comes back with them
+* **index:** a column is a name or node's `{name, DESC, opclass}` in
+  addIndex, addUniqueIndex and addIndexWith - DESC/ASC everywhere, an
+  operator class on PostgreSQL and CockroachDB, `{name, length}` for a
+  prefix on MySQL; a v2 migration keeps the columns as written, so an index
+  comes back in its order
+
+### Bug Fixes
+
+* **cockroachdb:** a computed column that is not stored is written
+  `VIRTUAL`; CockroachDB refused `AS (...)` alone
+* **v2:** a table created does not inherit the options node's dropTable
+  left behind for one of the same name
+
+### Driver
+
+* **driver:** `driver_t` takes two reserved slots, `setTableOptions` and
+  `indexColumn`, filled by `dbmDriverNew`; `dbmIndexColumn` writes one
+  index column with what a database has (`DBM_INDEX_OPCLASS`,
+  `DBM_INDEX_LENGTH`)
+
 ## 0.7.0 (2026-11-12)
 
 What node db-migrate 1.8.2, db-migrate-cockroachdb 5.10.0,
