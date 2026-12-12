@@ -266,6 +266,12 @@ int dbmPgChangeColumn(driver_t *self, const char *table, const char *column,
  * PostgreSQL has no CREATE DATABASE IF NOT EXISTS, so it is asked first.
  * CockroachDB has it, and keeps the generic version.
  */
+/** An index column, and its operator class - `text_pattern_ops` - if it says one. */
+static int pgIndexColumn(driver_t *self, dbm_text_t *out, const char *index,
+                         json_t column) {
+  return dbmIndexColumn(self, out, index, column, DBM_INDEX_OPCLASS);
+}
+
 static int pgCreateDatabase(driver_t *self, const char *name, bool ifNotExists) {
 
   if (ifNotExists && !self->dryRun) {
@@ -562,6 +568,9 @@ driver_t *dbmPgConnect(json_t config, char *why, size_t room, const char *name,
      what CockroachDB calls STORING */
   self->partialIndexes = true;
   self->indexStoring = "INCLUDE";
+
+  /* an index column may name its operator class: `{name, opclass}` */
+  self->indexColumn = pgIndexColumn;
 
   if (strcmp(name, "cockroachdb") != 0)
     self->createDatabase = pgCreateDatabase;

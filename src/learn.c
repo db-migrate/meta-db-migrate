@@ -55,6 +55,7 @@ typedef enum dbmAction {
   ACTION_ADD_FOREIGN_KEY "addForeignKey",
   ACTION_REMOVE_FOREIGN_KEY "removeForeignKey",
   ACTION_SET_DEPRECATED "setDeprecated",
+  ACTION_SET_TABLE_OPTIONS "setTableOptions",
 } dbm_action_t;
 
 struct schema_t {
@@ -427,6 +428,39 @@ static void learnColumnKeys(schema_t *self, const char *table, json_t spec) {
   }
 }
 
+/**
+ * A table dropped takes the options set on it later along, into what the
+ * record keeps of it - beside its columns, `{columns, expireAfter}`, which
+ * is how createTable takes them - so the table comes back with them, made
+ * by either tool. node leaves them behind in `e.o`.
+ */
+static void keepTableOptions(schema_t *self, const char *t) {
+
+  json_t options = schemaOf(self).e.o;
+  json_t set = options[t];
+
+  if (!isObject(set))
+    return;
+
+  json_t kept = child(recordOf(self), "c");
+  json_t spec = kept[t];
+
+  if (isObject(spec) && set.count() > 0) {
+
+    if (!isObject(spec.columns)) {
+      json_t wrapped = objectIn(kept);
+      wrapped.columns = spec;
+      place(kept, t, wrapped);
+      spec = kept[t];
+    }
+
+    for (option in set)
+      spec[option.keyOf()] = option;
+  }
+
+  options.remove(t);
+}
+
 /** What a step does to the schema, and the step that undoes it. */
 static int learn(schema_t *self, dbm_action_t action, step_t *step) {
 
@@ -442,6 +476,13 @@ static int learn(schema_t *self, dbm_action_t action, step_t *step) {
   case ACTION_CREATE_TABLE: {
     c[t] = step->spec;
     learnColumnKeys(self, t, step->spec);
+
+    /* a new table has the options it is given, not those of one before it
+       of the same name that node's dropTable left behind */
+    json_t stale = schema.e.o;
+
+    if (!absent(stale[t]))
+      stale.remove(t);
 
     const char *args[] = {t};
     record(self, 0, ACTION_DROP_TABLE, args, 1, NULL);
@@ -472,6 +513,8 @@ static int learn(schema_t *self, dbm_action_t action, step_t *step) {
         from.remove(t);
       }
     }
+
+    keepTableOptions(self, t);
 
     const char *args[] = {t};
     record(self, 1, ACTION_CREATE_TABLE, args, 1, NULL);
@@ -508,6 +551,14 @@ static int learn(schema_t *self, dbm_action_t action, step_t *step) {
         part[n] = held;
         part.remove(t);
       }
+    }
+
+    /* and the options set on it later, which node leaves behind */
+    json_t options = schema.e.o;
+
+    if (!absent(options[t])) {
+      options[n] = options[t];
+      options.remove(t);
     }
 
     const char *args[] = {n, t};
@@ -647,11 +698,16 @@ static int learn(schema_t *self, dbm_action_t action, step_t *step) {
       for (column in storing)
         stored.push(column.text());
 
+    /* a name, or node's {name, DESC, opclass}: kept as it was written */
     for (column in step->spec) {
 
       char name[256];
+      const char *named = dbmIndexColumnName(column);
 
-      unquoted(column.text(), name, sizeof name);
+      if (named[0] == '\0')
+        return fail(self, TEXT`index ${step->name} on ${t}: a column is a name or {name, DESC, opclass}`);
+
+      unquoted(named, name, sizeof name);
 
       if (needColumn(self, t, name))
         return -1;
@@ -782,6 +838,57 @@ static int learn(schema_t *self, dbm_action_t action, step_t *step) {
     recordWith(self, 2, ACTION_SET_DEPRECATED, args._node);
     return 0;
   }
+
+  case ACTION_SET_TABLE_OPTIONS: {
+
+    if (needTable(self, t))
+      return -1;
+
+    /**
+     * Options createTable was given stand beside the columns, `{columns,
+     * expireAfter}`, and those set later in `e.o[table]`, as node keeps
+     * them. What the table had of each named is recorded, null for one it
+     * did not have, for the undoing to set back.
+     */
+    json_t table = tableIn(self, t);
+    bool beside = isObject(table.columns);
+    json_t options = child(child(schema, "e"), "o");
+    json_t previous = objectIn(kept);
+
+    for (option in step->options) {
+
+      const char *k = option.keyOf();
+      json_t was = options[t][k];
+
+      if (absent(was) && beside)
+        was = table[k];
+
+      if (absent(was))
+        place(previous, k, viewOf(kept._doc, yyjson_mut_null(kept._doc)));
+      else
+        previous[k] = was;
+
+      /**
+       * From here on the option is in e.o or nowhere: node leaves one
+       * createTable was given beside the columns, and so would still read it
+       * there after it was reset.
+       */
+      if (beside)
+        table.remove(k);
+
+      if (strcmp(option.kind(), "null") == 0)
+        options[t].remove(k);
+      else
+        child(options, t)[k] = option;
+    }
+
+    if (isObject(options[t]) && options[t].count() == 0)
+      options.remove(t);
+
+    const char *args[] = {t};
+    record(self, 0, ACTION_SET_TABLE_OPTIONS, args, 1, previous._node);
+    return 0;
+  }
   }
 
   return fail(self, TEXT`a step v2 does not know`);
@@ -841,6 +948,13 @@ static int send(schema_t *self, dbm_action_t action, step_t *step) {
 
       char name[256];
 
+      /* node's {name, DESC, opclass} as it is: written by this tool or node's
+         cockroachdb driver, never with quotes */
+      if (isObject(column)) {
+        columns.push(column);
+        continue;
+      }
+
       unquoted(column.text(), name, sizeof name);
       columns.push(name);
     }
@@ -867,6 +981,10 @@ static int send(schema_t *self, dbm_action_t action, step_t *step) {
 
   case ACTION_REMOVE_FOREIGN_KEY:
     answer = driver->removeForeignKey(driver, t, step->name);
+    break;
+
+  case ACTION_SET_TABLE_OPTIONS:
+    answer = driver->setTableOptions(driver, t, step->options);
     break;
 
   /* learned only: nothing to send */
@@ -1073,10 +1191,11 @@ int schema_t__addIndexWith(schema_t *self, const char *table, const char *name,
   step_t step = {.table = table, .name = name,
                  .options = copyIn(schemaOf(self), options)};
 
-  /* `"name"` and `["name"]` are the same index, kept as the second */
-  if (strcmp(columns.kind(), "string") == 0) {
+  /* `"name"` and `["name"]` are the same index, kept as the second - and
+     so are `{name, DESC}` and `[{name, DESC}]` */
+  if (strcmp(columns.kind(), "string") == 0 || isObject(columns)) {
     step.spec = arrayIn(schemaOf(self));
-    step.spec.push(columns.text());
+    step.spec.push(columns);
   } else {
     step.spec = copyIn(schemaOf(self), columns);
   }
@@ -1119,6 +1238,28 @@ int schema_t__removeForeignKeyWith(schema_t *self, const char *table,
                                    const char *name, json_t options) {
   step_t step = {.table = table, .name = name};
   return dropping(self, ACTION_REMOVE_FOREIGN_KEY, &step, options);
+}
+
+/**
+ * node's setTableOptions, CockroachDB's row TTL on a table that is there.
+ * What it may say is checked before it is learned; whether the database has
+ * table options at all is the driver's to say, and a refusal rolls back.
+ */
+int schema_t__setTableOptions(schema_t *self, const char *table,
+                              json_t options) {
+
+  if (self->failed)
+    return -1;
+
+  if (!isObject(options))
+    return fail(self, TEXT`setTableOptions on ${table}: the options are an object - {expire, expireAfter, ttlJobCron}`);
+
+  for (option in options)
+    if (!(option.keyOf() in {"expire", "expireAfter", "ttlJobCron"}))
+      return fail(self, TEXT`setTableOptions: unknown table options ${option.keyOf()}`);
+
+  step_t step = {.table = table, .options = copyIn(schemaOf(self), options)};
+  return perform(self, ACTION_SET_TABLE_OPTIONS, &step);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1539,6 +1680,12 @@ static int undoEntry(schema_t *self, json_t entry) {
     case ACTION_REMOVE_COLUMN, ACTION_REMOVE_INDEX,
         ACTION_REMOVE_FOREIGN_KEY:
       step.name = args[1].text();
+      break;
+    case ACTION_SET_TABLE_OPTIONS:
+      /* the options the table had, null for those it did not */
+      if (!isObject(args[1]))
+        return fail(self, TEXT`a setTableOptions step without the options to set back`);
+      step.options = args[1];
       break;
     default:
       return fail(self, TEXT`a ${named} step cannot be undone as it stands`);

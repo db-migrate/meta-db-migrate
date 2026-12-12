@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         suite: [pg, cockroachdb, mysql, sqlite3, options, plugins, static, embed,
-                recovery, adopt, indexes, scopes, seeds, dml, releases, work]
+                recovery, adopt, indexes, ttl, scopes, seeds, dml, releases, work]
     steps:
       - uses: actions/checkout@v7
 
@@ -49,7 +49,7 @@ jobs:
               docker run -d --name dbm-meta-pg -e POSTGRES_PASSWORD=dbm \
                 -e POSTGRES_DB=dbm -p 127.0.0.1:55432:5432 postgres:12-alpine
               until pg_isready -q -h 127.0.0.1 -p 55432; do sleep 1; done ;;
-            cockroachdb)
+            cockroachdb|ttl)
               docker run -d --name dbm-meta-crdb -p 127.0.0.1:56257:26257 \
                 cockroachdb/cockroach:latest-v24.3 start-single-node --insecure
               until docker exec dbm-meta-crdb ./cockroach sql --insecure \

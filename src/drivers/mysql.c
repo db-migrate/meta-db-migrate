@@ -548,6 +548,12 @@ static int myStartMigration(driver_t *self) {
  * because a `runSql` with two in it is ordinary and the server reports on
  * each.
  */
+/** An index column, and the length of its prefix - `name(10)` - if it says one. */
+static int myIndexColumn(driver_t *self, dbm_text_t *out, const char *index,
+                         json_t column) {
+  return dbmIndexColumn(self, out, index, column, DBM_INDEX_LENGTH);
+}
+
 static driver_t *myOpen(json_t config, char *why, size_t room) {
 
   const char *host = config.host;
@@ -603,6 +609,9 @@ static driver_t *myOpen(json_t config, char *why, size_t room) {
   self->changeColumn = myChangeColumn;
   self->removeIndex = myRemoveIndex;
   self->removeForeignKey = myRemoveForeignKey;
+
+  /* an index column may be a prefix: `{name, length: 10}`, as node's mysql */
+  self->indexColumn = myIndexColumn;
 
   return self;
 }

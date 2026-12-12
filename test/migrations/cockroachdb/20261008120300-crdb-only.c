@@ -1,7 +1,7 @@
 /**
- * CockroachDB's own: a uuid key that fills itself, a computed column, a table
- * whose rows expire, an index dropped through its table - and what it
- * inherits from PostgreSQL. The enum and the primary key are migrations of
+ * CockroachDB's own: a uuid key that fills itself, computed columns - one
+ * stored, one virtual - a table whose rows expire, an index dropped through
+ * its table - and what it inherits from PostgreSQL. The enum and the primary key are migrations of
  * their own, because CockroachDB applies a schema change when its
  * transaction commits.
  */
@@ -17,6 +17,8 @@ static int up(migrator_t *db) {
   db->addColumn("pets", "name_length", {type: "computed", computedType: "int",
                                         function: "length(name)",
                                         stored: true});
+  db->addColumn("pets", "name_upper", {type: "computed", computedType: "string",
+                                       function: "upper(name)"});
 
   db->createTable("events", {
     columns: {
@@ -37,6 +39,7 @@ static int down(migrator_t *db) {
   db->removeIndex("events", "events_kind_idx");
   db->dropTable("events");
 
+  db->removeColumn("pets", "name_upper");
   db->removeColumn("pets", "name_length");
 
   /**

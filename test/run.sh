@@ -110,7 +110,10 @@ own() {
            where table_name = 'events' and column_name = 'id') || ' ' ||
            (select string_agg(column_name, ',' order by seq_in_index)
            from information_schema.statistics where table_name = 'events'
-           and index_name = 'events_pkey' and storing = 'NO')" ;;
+           and index_name = 'events_pkey' and storing = 'NO') || ' ' ||
+           (select count(*) from pets where name_upper = upper(name)) ||
+           ' ' || (select count(*) from [show create table pets]
+           where create_statement like '%upper(name)) VIRTUAL%')" ;;
     mysql)
       sql "select concat(column_type, ' ', (select column_type from
            information_schema.columns where table_schema = 'dbm' and
@@ -134,7 +137,7 @@ own() {
 ownWanted() {
   case $driver in
     pg) echo "character varying(32) 1 small,large" ;;
-    cockroachdb) echo "3 uuid kind,id" ;;
+    cockroachdb) echo "3 uuid kind,id 3 1" ;;
     mysql) echo "int unsigned mediumtext RESTRICT enum('calm','Wild','it''s') utf8mb4_bin" ;;
     sqlite3) echo "pets CASCADE 1" ;;
   esac
@@ -146,7 +149,8 @@ ownWanted() {
 indexes() {
   case $driver in
     pg)
-      sql "select indexdef from pg_indexes where indexname = 'v2_kennels_cover'" ;;
+      sql "select string_agg(indexdef, '; ' order by indexname) from pg_indexes
+           where indexname in ('v2_kennels_cover', 'v2_kennels_order')" ;;
     cockroachdb)
       sql "select string_agg(indexdef, '; ' order by indexname) from pg_indexes
            where indexname like 'v2_kennels_%' and indexname != 'v2_kennels_pkey'
@@ -156,16 +160,23 @@ indexes() {
 
 indexesWanted() {
   case $driver in
-    pg) echo "CREATE UNIQUE INDEX v2_kennels_cover ON public.v2_kennels USING btree (name) INCLUDE (capacity) WHERE (capacity > 0)" ;;
-    cockroachdb) echo "CREATE UNIQUE INDEX v2_kennels_cover ON dbm.public.v2_kennels USING btree (name ASC) STORING (capacity, traits) WHERE (capacity > 0); CREATE INDEX v2_kennels_traits ON dbm.public.v2_kennels USING gin (traits)" ;;
+    pg) echo "CREATE UNIQUE INDEX v2_kennels_cover ON public.v2_kennels USING btree (name) INCLUDE (capacity) WHERE (capacity > 0); CREATE INDEX v2_kennels_order ON public.v2_kennels USING btree (name text_pattern_ops DESC, capacity)" ;;
+    cockroachdb) echo "CREATE UNIQUE INDEX v2_kennels_cover ON dbm.public.v2_kennels USING btree (name ASC) STORING (capacity, traits) WHERE (capacity > 0); CREATE INDEX v2_kennels_order ON dbm.public.v2_kennels USING btree (capacity DESC, name ASC); CREATE INDEX v2_kennels_traits ON dbm.public.v2_kennels USING gin (traits); CREATE INDEX v2_kennels_trgm ON dbm.public.v2_kennels USING gin (name gin_trgm_ops)" ;;
   esac
 }
 
 indexesLearned() {
   case $driver in
-    pg) echo '{"v2_kennels":{"v2_kennels_cover":{"t":"v2_kennels","c":["name"],"u":true,"w":"capacity > 0","s":["capacity"]}}}' ;;
-    cockroachdb) echo '{"v2_kennels":{"v2_kennels_traits":{"t":"v2_kennels","c":["traits"],"v":true},"v2_kennels_cover":{"t":"v2_kennels","c":["name"],"u":true,"w":"capacity > 0","s":["capacity","traits"]}}}' ;;
+    pg) echo '{"v2_kennels":{"v2_kennels_cover":{"t":"v2_kennels","c":["name"],"u":true,"w":"capacity > 0","s":["capacity"]},"v2_kennels_order":{"t":"v2_kennels","c":[{"name":"name","opclass":"text_pattern_ops","DESC":true},"capacity"]}}}' ;;
+    cockroachdb) echo '{"v2_kennels":{"v2_kennels_traits":{"t":"v2_kennels","c":["traits"],"v":true},"v2_kennels_cover":{"t":"v2_kennels","c":["name"],"u":true,"w":"capacity > 0","s":["capacity","traits"]},"v2_kennels_order":{"t":"v2_kennels","c":[{"name":"capacity","DESC":true},{"name":"name","DESC":false}]},"v2_kennels_trgm":{"t":"v2_kennels","c":[{"name":"name","opclass":"gin_trgm_ops"}],"v":true}}}' ;;
   esac
+}
+
+# an index's columns as MySQL keeps them: name, prefix length, A or D
+prefixIndex() {
+  sql "select group_concat(concat(column_name, ':', coalesce(sub_part, ''),
+       ':', collation) order by seq_in_index) from information_schema.statistics
+       where table_schema = 'dbm' and index_name = 'audit_note_prefix'"
 }
 
 # SQLite's own migration renames it, to show that it can
@@ -261,6 +272,11 @@ for driver in $drivers; do
   expect "a migration in SQL, quotes and all" "it's; \"quoted\" fine" \
     "$(sql "select body from notes")"
   expect "and what only $driver does" "$(ownWanted)" "$(own)"
+
+  if [ "$driver" = mysql ]; then
+    expect "an index column may be a prefix, and descending" "note:10:A,id::D" \
+      "$(prefixIndex)"
+  fi
 
   if [ -n "$(indexesWanted)" ]; then
     expect "an index's options are learned, the stored columns as s" \

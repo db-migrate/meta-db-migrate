@@ -191,9 +191,10 @@ struct driver_t {
                       json_t spec);
 
   /**
-   * `options` is an object - `{unique, inverted, where, storing}`, every key
-   * optional, `storing` a name or a list of them - or nothing for a plain
-   * index. `where` is SQL, written as it is.
+   * `columns` are names or node's `{name, DESC, opclass}`, each written by
+   * `indexColumn`. `options` is an object - `{unique, inverted, where,
+   * storing}`, every key optional, `storing` a name or a list of them - or
+   * nothing for a plain index. `where` is SQL, written as it is.
    */
   int (*addIndex)(driver_t *self, const char *table, const char *name,
                   json_t columns, json_t options);
@@ -240,8 +241,29 @@ struct driver_t {
    * function there. A driver built before that never touches it, and so has
    * the generic behaviour, which is what a driver that knows nothing about
    * a new operation should have.
+   *
+   * Taken so far, from the front, by 0.8: setTableOptions and indexColumn.
    */
-  void *reserved[16];
+
+  /**
+   * Table options of a table that is there, set or reset - node's
+   * setTableOptions: `{expireAfter: "30 days"}`, null resetting one. The
+   * generic version refuses, as every database but CockroachDB has none.
+   */
+  int (*setTableOptions)(driver_t *self, const char *table, json_t options);
+
+  /**
+   * One column of an index, as `addIndex` lists them: a name, or node's
+   * `{name, DESC, opclass, length}` - `DESC: true` for DESC, `false` for ASC,
+   * an operator class, a prefix length. The generic version writes the name
+   * and the order and refuses the rest; PostgreSQL's writes an operator class
+   * as well, MySQL's a length - see dbmIndexColumn.
+   */
+  int (*indexColumn)(driver_t *self, dbm_text_t *out, const char *index,
+                     json_t column);
+
+  /* the slots still free */
+  void *reserved[14];
 };
 
 /**
@@ -300,6 +322,27 @@ int dbmBaseRenameColumn(driver_t *self, const char *table, const char *from,
 int dbmBaseAddIndex(driver_t *self, const char *table, const char *name,
                     json_t columns, json_t options);
 int dbmBaseRemoveIndex(driver_t *self, const char *table, const char *name);
+int dbmBaseSetTableOptions(driver_t *self, const char *table, json_t options);
+int dbmBaseIndexColumn(driver_t *self, dbm_text_t *out, const char *index,
+                       json_t column);
+
+/**
+ * An index column's name, whichever way it was written - `"name"` or
+ * `{name: "name", DESC: true}` - or "" for anything else.
+ */
+const char *dbmIndexColumnName(json_t column);
+
+/**
+ * One index column written, with what of node's `{name, DESC, opclass,
+ * length}` the database has - `DBM_INDEX_OPCLASS`, `DBM_INDEX_LENGTH` (a
+ * prefix, MySQL's) - and the rest refused: the generic `indexColumn` is this
+ * with 0, a driver's override names what it has.
+ */
+enum { DBM_INDEX_OPCLASS = 1, DBM_INDEX_LENGTH = 2 };
+
+int dbmIndexColumn(driver_t *self, dbm_text_t *out, const char *index,
+                   json_t column, unsigned has);
+
 int dbmBaseAddForeignKey(driver_t *self, const char *table,
                          const char *referenced, const char *name,
                          json_t mapping, json_t rules);

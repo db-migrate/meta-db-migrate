@@ -1060,21 +1060,95 @@ static void namesOf(json_t given, names_t *names) {
       names->push(column.text());
 }
 
+const char *dbmIndexColumnName(json_t column) {
+
+  if (strcmp(column.kind(), "string") == 0)
+    return column.text();
+
+  if (strcmp(column.kind(), "object") == 0 &&
+      strcmp(column.name.kind(), "string") == 0)
+    return column.name.text();
+
+  return "";
+}
+
+int dbmIndexColumn(driver_t *self, dbm_text_t *out, const char *index,
+                   json_t column, unsigned has) {
+
+  if (strcmp(column.kind(), "string") == 0) {
+    self->quoteName(self, out, column.text());
+    return 0;
+  }
+
+  if (strcmp(column.kind(), "object") != 0)
+    return dbmFail(self, TEXT`index ${index}: a column is a name or {name, DESC, opclass}`);
+
+  for (said in column)
+    if (!(said.keyOf() in {"name", "DESC", "opclass", "length"}))
+      return dbmFail(self, TEXT`index ${index}: a column says name, DESC, opclass and length, not "${said.keyOf()}"`);
+
+  const char *name = dbmIndexColumnName(column);
+  json_t order = column.DESC;
+  json_t opclass = column.opclass;
+  json_t length = column.length;
+
+  if (name[0] == '\0')
+    return dbmFail(self, TEXT`index ${index}: a column written as an object says its name`);
+
+  if (!order.isNothing() && strcmp(order.kind(), "bool") != 0)
+    return dbmFail(self, TEXT`index ${index}: DESC of ${name} is true or false`);
+
+  if (!opclass.isNothing() && (strcmp(opclass.kind(), "string") != 0 ||
+                               opclass.text()[0] == '\0'))
+    return dbmFail(self, TEXT`index ${index}: the opclass of ${name} is a name`);
+
+  if (!opclass.isNothing() && !(has & DBM_INDEX_OPCLASS))
+    return dbmFail(self, TEXT`index ${index}: ${self->name} has no operator classes (opclass)`);
+
+  if (!length.isNothing() &&
+      (strcmp(length.kind(), "number") != 0 || length.number() <= 0))
+    return dbmFail(self, TEXT`index ${index}: the length of ${name} is a number above 0`);
+
+  if (!length.isNothing() && !(has & DBM_INDEX_LENGTH))
+    return dbmFail(self, TEXT`index ${index}: ${self->name} has no prefix lengths in an index (length)`);
+
+  self->quoteName(self, out, name);
+
+  if (!length.isNothing())
+    out->append(TEXT`(${length.number()})`);
+
+  /* the operator class before the order, which is where SQL has it - node's
+     cockroachdb driver writes it after, which the database refuses */
+  if (!opclass.isNothing()) {
+    out->put(" ");
+    out->put(opclass.text());
+  }
+
+  if (!order.isNothing())
+    out->put(order.truth() ? " DESC" : " ASC");
+
+  return 0;
+}
+
+int dbmBaseIndexColumn(driver_t *self, dbm_text_t *out, const char *index,
+                       json_t column) {
+  return dbmIndexColumn(self, out, index, column, 0);
+}
+
 int dbmBaseAddIndex(driver_t *self, const char *table, const char *name,
                     json_t columns, json_t options) {
 
   dbm_text_t sql = {0};
   defer sql.release();
 
-  names_t names;
-  defer names.release();
-
   names_t stored;
   defer stored.release();
 
-  namesOf(columns, &names);
+  /* `"name"` and `["name"]` are the same index */
+  bool one = strcmp(columns.kind(), "string") == 0 ||
+             strcmp(columns.kind(), "object") == 0;
 
-  if (names.count == 0)
+  if (!one && columns.count() == 0)
     return dbmFail(self, TEXT`index ${name} on ${table} with no columns`);
 
   /* what an index may say, refused where the database cannot say it */
@@ -1106,7 +1180,21 @@ int dbmBaseAddIndex(driver_t *self, const char *table, const char *name,
   sql.put(" ON ");
   self->quoteName(self, &sql, table);
   sql.put(" (");
-  putNames(self, &sql, names.items, names.count);
+
+  if (one) {
+    if (self->indexColumn(self, &sql, name, columns))
+      return -1;
+  } else {
+    for (int i = 0; i < columns.count(); ++i) {
+
+      if (i > 0)
+        sql.put(", ");
+
+      if (self->indexColumn(self, &sql, name, columns[i]))
+        return -1;
+    }
+  }
+
   sql.put(")");
 
   if (stored.count > 0) {
@@ -1122,6 +1210,12 @@ int dbmBaseAddIndex(driver_t *self, const char *table, const char *name,
   }
 
   return dbmSend(self, &sql);
+}
+
+/** Table options are CockroachDB's: every other database refuses them. */
+int dbmBaseSetTableOptions(driver_t *self, const char *table, json_t options) {
+  (void)options;
+  return dbmFail(self, TEXT`setTableOptions on ${table}: ${self->name} has no table options to set, they are CockroachDB's`);
 }
 
 int dbmBaseRemoveIndex(driver_t *self, const char *table, const char *name) {
@@ -1457,6 +1551,8 @@ driver_t *dbmDriverNew(const char *name, size_t size) {
   self->changeColumn = missingChangeColumn;
   self->addIndex = dbmBaseAddIndex;
   self->removeIndex = dbmBaseRemoveIndex;
+  self->setTableOptions = dbmBaseSetTableOptions;
+  self->indexColumn = dbmBaseIndexColumn;
   self->addForeignKey = dbmBaseAddForeignKey;
   self->removeForeignKey = dbmBaseRemoveForeignKey;
   self->insert = dbmBaseInsert;

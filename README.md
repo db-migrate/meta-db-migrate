@@ -131,6 +131,51 @@ and so is an option nobody knows. A v2 migration learns the options in node
 node does the same with the state this one wrote, and the other way round.
 `storing` is not in node's drivers yet except db-migrate-cockroachdb's.
 
+A column of an index is a name, or node's `{name, DESC, opclass}` - in
+`addIndex`, `addUniqueIndex` and `addIndexWith` alike:
+
+```c
+db->addIndexWith("events", "events_recent",
+                 ["tenant", {name: "created_at", DESC: true}], {});
+db->addIndexWith("docs", "docs_title", [{name: "title", opclass: "gin_trgm_ops"}],
+                 {inverted: true});                      /* CockroachDB */
+db->addIndex("docs", "docs_slug", [{name: "slug", opclass: "text_pattern_ops"}]);
+```
+
+The operator class is written before the order, `"title" gin_trgm_ops DESC`,
+where SQL has it.
+
+| Key | | pg | cockroachdb | mysql | sqlite3 |
+|---|---|---|---|---|---|
+| `DESC` | `true` for `DESC`, `false` for `ASC` | yes | yes | yes | yes |
+| `opclass` | an operator class, written as it is | yes | yes | – | – |
+| `length` | a prefix of the column, as node's mysql driver | – | – | yes | – |
+
+A v2 migration keeps the columns as they were written, objects and all, in
+the index's `c`, as node's cockroachdb driver does.
+
+### Row TTL on a table that is there
+
+CockroachDB's row TTL - `expire`, `expireAfter`, `ttlJobCron`, which
+`createTable` takes beside `columns` - set or reset later, node's
+`setTableOptions` (db-migrate-cockroachdb 5.12.0), with
+`#include <db_migrate/cockroachdb.h>`:
+
+```c
+db->setTableOptions("sessions", {expire: "expires_at", ttlJobCron: "@hourly"});
+db->setTableOptions("sessions", {expireAfter: null});
+db->setTableOptions("events", {expire: {raw: "created_at + INTERVAL '90 days'"}});
+```
+
+`expire` is a column's name, or `{raw: "..."}` for an expression. null
+resets an option; with nothing left that expires rows the row TTL is turned
+off as a whole. In a v2 migration the options the table had are recorded -
+`{"t":0,"a":"setTableOptions","c":["sessions",{"expireAfter":null}]}`, the
+options themselves in the schema's `e.o` - so undoing it sets them back,
+and node does the same with the state this one wrote. A table dropped by a
+v2 migration takes its options into the record, beside its columns, and
+comes back with them.
+
 ### Objects made outside v2 migrations
 
 `db->adopt()` declares a table, column, index or foreign key that a v1
@@ -475,7 +520,7 @@ writes. See `include/db_migrate_driver.h`.
 | Driver | database.json | Special features (header) | Notes |
 |---|---|---|---|
 | `pg` | `host`, `port`, `user`, `password`, `database`, `sslmode` | sequences, enums (`db_migrate/pg.h`) | DDL is transactional |
-| `cockroachdb` | as pg | additionally `changePrimaryKey`, `uuid` keys, computed columns, row TTL (`db_migrate/cockroachdb.h`) | extends pg. A column added to an existing table cannot be used until its transaction commits, so adding a column and filling it are two migrations |
+| `cockroachdb` | as pg | additionally `changePrimaryKey`, `setTableOptions`, `uuid` keys, computed columns, row TTL (`db_migrate/cockroachdb.h`) | extends pg. A column added to an existing table cannot be used until its transaction commits, so adding a column and filling it are two migrations |
 | `mysql` | `host`, `port`, `user`, `password`, `database`, `socketPath` | table options (`engine`, `charset`), `unsigned`, `after`, `comment` | MySQL commits before every DDL statement. A failed migration keeps the DDL it already ran, only its record is rolled back |
 | `sqlite3` | `filename`, `busyTimeout` (ms, 10000) | – | foreign keys are written into the column (`REFERENCES`). Changing a column in place is not possible and is refused with a reason |
 
@@ -493,7 +538,8 @@ test/options.sh               # --ignore-on-init, --log-level, dry runs
 test/static.sh                # build-app --static: glibc only, on bare Debian/Fedora
 test/embed.sh                 # dbmMigrateUp from a shared object with its own runtime
 test/recovery.sh              # v2 runs that die or fail halfway, resumed and rolled back
-test/indexes.sh               # addIndexWith: written, refused, learned, created again
+test/indexes.sh               # addIndexWith and index columns: written, refused, learned, created again
+test/ttl.sh                   # setTableOptions on CockroachDB, v1 and v2, and to node db-migrate and back
 test/compat.sh                # moving a project from node db-migrate and back
 ```
 
@@ -540,8 +586,8 @@ another) and runs every suite on Ubuntu
 24.04, each in its own job: `run.sh` once per database (started with
 `docker run`, as at the top of `test/run.sh`), plus `options.sh`,
 `plugins.sh`, `static.sh`, `embed.sh`, `recovery.sh`, `adopt.sh`,
-`indexes.sh`, `scopes.sh`, `seeds.sh`, `dml.sh`, `releases.sh`, `work.sh` and
-`compat.sh`. The last one moves a project from node
+`indexes.sh`, `ttl.sh` (on CockroachDB, without node there), `scopes.sh`,
+`seeds.sh`, `dml.sh`, `releases.sh`, `work.sh` and `compat.sh`. The last one moves a project from node
 db-migrate to this and back, against node-db-migrate and its pg driver as
 published (`NODE_DB_MIGRATE_REF`, `NODE_PG_REF`, default `master`).
 

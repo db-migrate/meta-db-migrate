@@ -10,14 +10,15 @@
  *
  * - types: `uuid`, `jsonb`, `float` and `timestamptz` are CockroachDB's own
  *   words, an `enum` column names its type, and a `computed` column is an
- *   expression rather than a type
+ *   expression rather than a type, STORED or VIRTUAL
  * - a key that counts itself up may be a UUID, filled by gen_random_uuid()
  * - `CURRENT_TIMESTAMP()` and `NOW()` are function calls, and a column may
  *   say what it becomes `ON UPDATE`
  * - an index belongs to its table: `DROP INDEX "t"@"i"`, it keeps the
  *   columns it stores with `STORING` rather than `INCLUDE`, and it may be
  *   `INVERTED`
- * - a table may expire its rows: `{columns: ..., expireAfter: "30 days"}`
+ * - a table may expire its rows: `{columns: ..., expireAfter: "30 days"}`,
+ *   and `setTableOptions` sets or resets that on a table that is there
  * - `changePrimaryKey`, which PostgreSQL has no single statement for
  *
  * And one thing that is the database's, not the driver's. A table created in
@@ -143,7 +144,9 @@ static int crdbColumnDef(driver_t *self, dbm_text_t *out, const char *table,
   /**
    * `{type: "computed", computedType: "int", function: "a + b", stored:
    * true}` - a column that is an expression over the others. The function
-   * is the migration author's own SQL, trusted the way `runSql` is.
+   * is the migration author's own SQL, trusted the way `runSql` is. Kept in
+   * the row with `stored: true`, computed when read otherwise - VIRTUAL,
+   * which CockroachDB wants said: `AS (...)` alone it refuses.
    */
   if (type in {"computed", "COMPUTED"}) {
 
@@ -159,7 +162,7 @@ static int crdbColumnDef(driver_t *self, dbm_text_t *out, const char *table,
     out->put(mapped != NULL ? mapped : of);
     out->put(" AS (");
     out->put(function);
-    out->put(spec.stored.truth() ? ") STORED" : ")");
+    out->put(spec.stored.truth() ? ") STORED" : ") VIRTUAL");
     return self->columnConstraint(self, out, table, column, spec, options);
   }
 
@@ -234,44 +237,276 @@ static int crdbChangeColumn(driver_t *self, const char *table,
   return dbmSend(self, &sql);
 }
 
+/** Whether `text` is a plain name - a column - rather than an expression. */
+static bool plainName(const char *text) {
+
+  if (!((text[0] >= 'a' && text[0] <= 'z') ||
+        (text[0] >= 'A' && text[0] <= 'Z') || text[0] == '_'))
+    return false;
+
+  for (const char *at = text + 1; *at != '\0'; ++at)
+    if (!((*at >= 'a' && *at <= 'z') || (*at >= 'A' && *at <= 'Z') ||
+          (*at >= '0' && *at <= '9') || *at == '_'))
+      return false;
+
+  return true;
+}
+
 /**
- * Row expiry: `expire` is an expression saying when a row is due,
- * `expireAfter` an interval after which every row is, and `ttlJobCron` when
- * the job that removes them runs.
+ * `ttl_expiration_expression`'s value, a string constant holding SQL. A
+ * column's name is written as one, quoted - `'"expires_at"'` - as node's
+ * driver does; `{raw: "..."}` is an expression written as it is. Anything
+ * else written as text is taken for an expression too, as before node knew
+ * `raw`: node reads such a value as a column's name.
+ */
+static int crdbExpire(driver_t *self, dbm_text_t *out, json_t expire) {
+
+  if (strcmp(expire.kind(), "object") == 0) {
+
+    const char *raw = expire.raw;
+
+    if (raw[0] == '\0')
+      return dbmFail(self, TEXT`expire is a column's name or {raw: "an expression"}`);
+
+    self->quoteText(self, out, raw);
+    return 0;
+  }
+
+  const char *named = expire.text();
+
+  if (strcmp(expire.kind(), "string") != 0 || named[0] == '\0')
+    return dbmFail(self, TEXT`expire is a column's name or {raw: "an expression"}`);
+
+  if (!plainName(named)) {
+    self->quoteText(self, out, named);
+    return 0;
+  }
+
+  dbm_text_t name = {0};
+  defer name.release();
+
+  self->quoteName(self, &name, named);
+
+  if (name.failed || name.text == NULL)
+    return dbmFail(self, TEXT`out of memory writing a statement`);
+
+  self->quoteText(self, out, name.text);
+  return 0;
+}
+
+/** The table options node's createTable and setTableOptions take, and their names here. */
+static const char *const ttlKeys[] = {"expire", "expireAfter", "ttlJobCron"};
+static const char *const ttlParameters[] = {
+    "ttl_expiration_expression", "ttl_expire_after", "ttl_job_cron"};
+
+/** `ttl_expire_after = '30 days'`: one option and its value. */
+static int crdbTtlSetting(driver_t *self, dbm_text_t *out, int at,
+                          json_t value) {
+
+  out->put(ttlParameters[at]);
+  out->put(" = ");
+
+  if (at == 0)
+    return crdbExpire(self, out, value);
+
+  if (strcmp(value.kind(), "string") != 0 || value.text()[0] == '\0')
+    return dbmFail(self, TEXT`${ttlKeys[at]} is text`);
+
+  self->quoteText(self, out, value.text());
+  return 0;
+}
+
+/**
+ * Row expiry: `expire` saying when a row is due - a column, or `{raw}` for
+ * an expression - `expireAfter` an interval after which every row is, and
+ * `ttlJobCron` when the job that removes them runs.
  */
 static int crdbTableOptions(driver_t *self, dbm_text_t *out, const char *table,
                             json_t spec) {
 
-  const char *expire = spec.expire;
-  const char *after = spec.expireAfter;
-  const char *cron = spec.ttlJobCron;
   bool first = true;
 
   (void)table;
 
-  if (expire[0] == '\0' && after[0] == '\0' && cron[0] == '\0')
+  for (int at = 0; at < (int)countof(ttlKeys); ++at) {
+
+    json_t value = spec[ttlKeys[at]];
+
+    if (value.isNothing())
+      continue;
+
+    out->put(first ? " WITH (" : ", ");
+    first = false;
+
+    if (crdbTtlSetting(self, out, at, value))
+      return -1;
+  }
+
+  if (!first)
+    out->put(")");
+
+  return 0;
+}
+
+/**
+ * Which of the options that expire rows the table has now, as CockroachDB
+ * keeps them: `{ttl='on',ttl_expiration_expression='...'}`.
+ */
+static int crdbExpiring(driver_t *self, const char *table, bool has[2]) {
+
+  dbm_text_t name = {0};
+  defer name.release();
+
+  self->quoteName(self, &name, table);
+
+  json_t params = [];
+  json_t rows;
+
+  params.push(name.text != NULL ? name.text : "");
+
+  int answer = dbmQueryParams(self,
+                              "SELECT array_to_string(reloptions, ',') AS o "
+                              "FROM pg_class WHERE oid = ?::REGCLASS",
+                              params, &rows, true);
+
+  params.release();
+
+  if (answer != 0)
+    return -1;
+
+  const char *options = rows.count() > 0 ? rows[0].o.text() : "";
+
+  has[0] = strstr(options, "ttl_expiration_expression=") != NULL;
+  has[1] = strstr(options, "ttl_expire_after=") != NULL;
+
+  rows.release();
+  return 0;
+}
+
+/**
+ * node's setTableOptions: the options createTable takes, set on a table
+ * that is there - null resets one. Set first, then reset, so one option can
+ * take another's place. Nothing left that expires rows turns the row TTL off
+ * as a whole, which is what CockroachDB wants for it - asked of the table,
+ * not only of the call, so an expression stays when the interval beside it
+ * goes.
+ */
+static int crdbSetTableOptions(driver_t *self, const char *table,
+                               json_t options) {
+
+  if (strcmp(options.kind(), "object") != 0)
+    return dbmFail(self, TEXT`setTableOptions on ${table}: the options are an object - {expire, expireAfter, ttlJobCron}`);
+
+  for (option in options)
+    if (!(option.keyOf() in {"expire", "expireAfter", "ttlJobCron"}))
+      return dbmFail(self, TEXT`setTableOptions: unknown table options ${option.keyOf()}`);
+
+  bool set[3] = {false, false, false};
+  bool reset[3] = {false, false, false};
+  int sets = 0;
+  int resets = 0;
+
+  for (int at = 0; at < (int)countof(ttlKeys); ++at) {
+
+    const char *kind = options[ttlKeys[at]].kind();
+
+    if (strcmp(kind, "null") == 0) {
+      reset[at] = true;
+      ++resets;
+    } else if (strcmp(kind, "nothing") != 0) {
+      set[at] = true;
+      ++sets;
+    }
+  }
+
+  if (sets == 0 && resets == 0)
     return 0;
 
-  out->put(" WITH (");
+  /* whether anything expires rows afterwards, when this takes something away */
+  bool off = false;
 
-  if (expire[0] != '\0') {
-    out->put("ttl_expiration_expression = ");
-    self->quoteText(self, out, expire);
-    first = false;
+  if (reset[0] || reset[1]) {
+
+    bool has[2] = {true, true};
+
+    /* a table this dry run only pretended to make cannot be asked */
+    if (crdbExpiring(self, table, has) && !self->dryRun)
+      return -1;
+
+    off = !(set[0] || (has[0] && !reset[0]) || set[1] ||
+            (has[1] && !reset[1]));
   }
 
-  if (after[0] != '\0') {
-    out->put(first ? "ttl_expire_after = " : ", ttl_expire_after = ");
-    self->quoteText(self, out, after);
-    first = false;
+  dbm_text_t sql = {0};
+  defer sql.release();
+
+  if (off) {
+
+    if (set[2])
+      return dbmFail(self, TEXT`setTableOptions on ${table}: ttlJobCron needs rows that expire, and nothing would - expire or expireAfter`);
+
+    sql.put("ALTER TABLE ");
+    self->quoteName(self, &sql, table);
+    sql.put(" RESET (ttl)");
+    return dbmSend(self, &sql);
   }
 
-  if (cron[0] != '\0') {
-    out->put(first ? "ttl_job_cron = " : ", ttl_job_cron = ");
-    self->quoteText(self, out, cron);
+  if (sets > 0) {
+
+    bool first = true;
+
+    sql.put("ALTER TABLE ");
+    self->quoteName(self, &sql, table);
+    sql.put(" SET (");
+
+    for (int at = 0; at < (int)countof(ttlKeys); ++at) {
+
+      if (!set[at])
+        continue;
+
+      if (!first)
+        sql.put(", ");
+      first = false;
+
+      if (crdbTtlSetting(self, &sql, at, options[ttlKeys[at]]))
+        return -1;
+    }
+
+    sql.put(")");
+
+    if (dbmSend(self, &sql))
+      return -1;
   }
 
-  out->put(")");
+  if (resets > 0) {
+
+    dbm_text_t again = {0};
+    defer again.release();
+
+    bool first = true;
+
+    again.put("ALTER TABLE ");
+    self->quoteName(self, &again, table);
+    again.put(" RESET (");
+
+    for (int at = 0; at < (int)countof(ttlKeys); ++at) {
+
+      if (!reset[at])
+        continue;
+
+      if (!first)
+        again.put(", ");
+      first = false;
+
+      again.put(ttlParameters[at]);
+    }
+
+    again.put(")");
+
+    if (dbmSend(self, &again))
+      return -1;
+  }
+
   return 0;
 }
 
@@ -321,6 +556,23 @@ int migrator_t__changePrimaryKey(migrator_t *self, const char *table,
   return self->fail(TEXT`${self->driver->error}`);
 }
 
+/**
+ * `db->setTableOptions("sessions", {expireAfter: "30 days"})` - node's, on a
+ * table that is there; null resets an option. Refused anywhere else by the
+ * driver, which has no table options.
+ */
+int migrator_t__setTableOptions(migrator_t *self, const char *table,
+                                json_t options) {
+
+  if (self->failed)
+    return -1;
+
+  if (self->driver->setTableOptions(self->driver, table, options) == 0)
+    return 0;
+
+  return self->fail(TEXT`${self->driver->error}`);
+}
+
 static driver_t *crdbOpen(json_t config, char *why, size_t room) {
 
   driver_t *self =
@@ -335,6 +587,7 @@ static driver_t *crdbOpen(json_t config, char *why, size_t room) {
   self->removeIndex = crdbRemoveIndex;
   self->changeColumn = crdbChangeColumn;
   self->tableOptions = crdbTableOptions;
+  self->setTableOptions = crdbSetTableOptions;
 
   /* a covering index stores its columns, and an index may be INVERTED */
   self->indexStoring = "STORING";

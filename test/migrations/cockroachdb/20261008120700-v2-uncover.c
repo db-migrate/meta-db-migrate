@@ -3,7 +3,9 @@
 
 static int migrate(schema_t *db) {
   db->removeIndex("v2_kennels", "v2_kennels_traits");
-  return db->removeIndex("v2_kennels", "v2_kennels_cover");
+  db->removeIndex("v2_kennels", "v2_kennels_cover");
+  db->removeIndex("v2_kennels", "v2_kennels_order");
+  return db->removeIndex("v2_kennels", "v2_kennels_trgm");
 }
 
 DBM_MIGRATION_V2(migrate)

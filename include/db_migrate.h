@@ -169,7 +169,11 @@ int migrator_t__renameColumn(migrator_t *self, const char *table,
 int migrator_t__changeColumn(migrator_t *self, const char *table,
                              const char *column, json_t spec);
 
-/** `columns` is an array of names: `db->addIndex("pets", "pets_name", ["name"])`. */
+/**
+ * `columns` is an array of names: `db->addIndex("pets", "pets_name",
+ * ["name"])`. A column may also be node's `{name, DESC, opclass}` -
+ * `{name: "born", DESC: true}` - or, on MySQL, `{name, length}` for a prefix.
+ */
 int migrator_t__addIndex(migrator_t *self, const char *table, const char *name,
                          json_t columns);
 int migrator_t__addUniqueIndex(migrator_t *self, const char *table,
@@ -336,7 +340,8 @@ int schema_t__addUniqueIndex(schema_t *self, const char *table,
  * As migrator_t's addIndexWith. The options are learned as node 1.8.2 keeps
  * them - `u`, `v` (inverted), `w` (where) - and the stored columns under `s`,
  * so an index removed by a later migration, or with its table, comes back
- * with all of them.
+ * with all of them. Columns written as `{name, DESC, opclass}` are kept as
+ * they are in `c`, as node's cockroachdb driver keeps them.
  */
 int schema_t__addIndexWith(schema_t *self, const char *table, const char *name,
                            json_t columns, json_t options);
