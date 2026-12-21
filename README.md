@@ -560,12 +560,12 @@ library's header directly: the yaml plugin says
 itself knows none of it. This needs meta `90db752` or newer
 (`meta --version`), whose `json_t` keeps its own fields as `_node` and
 `_refused`. From `b83c159` on, meta hides its runtime's names in the object
-that links it (`META_INTERNAL`), and the launcher's drivers - shared objects
-that reach the runtime inside the launcher - no longer link against an
-installed meta, whose `libmeta_runtime.a` is built that way. Until that is
-followed here, CI and the release use `wxone/meta:7fda349`. A program that
-links the archives (`libdbmigrate-core.a` and a driver) into itself is not
-affected: there the runtime is one copy in one object, hidden or not.
+that links it (`META_INTERNAL`), and the launcher's drivers are shared
+objects that reach the runtime inside the launcher. So everything here is
+built with `META_INTERNAL` empty, against `libmeta_runtime_exported.a`,
+which meta's image has beside `libmeta_runtime.a` from `946da7c` on; a meta
+that hides its runtime and has no such archive is refused with that reason.
+CI and the release use `wxone/meta:946da7c`.
 
 ## CI and releases
 
@@ -575,7 +575,7 @@ This repository only uses it. meta bakes that path into itself, so it has to
 stay at `/opt/meta`:
 
 ```sh
-docker create --name meta wxone/meta:7fda349
+docker create --name meta wxone/meta:946da7c
 sudo docker cp meta:/opt/meta /opt/meta && docker rm meta
 META_ROOT=/opt/meta ./build.sh
 ```
@@ -611,8 +611,9 @@ what the release brings and that no scanner can find in a binary: meta and
 its runtime, yyjson, and the static libraries, each with version, license
 and origin.
 
-The name of the tarball says which glibc it needs: built on Ubuntu 24.04,
-it is `glibc2.39`. A release against an older glibc needs a meta that runs
+Each release has a tarball for x86_64 and one for aarch64 (arm64), each
+built natively on its own architecture. The name says which, and which glibc
+it needs: built on Ubuntu 24.04, it is `glibc2.39`. A release against an older glibc needs a meta that runs
 there too: today's needs glibc 2.34, and is bound to the compiler it was
 built with. Once meta is built on glibc 2.28 and asks the compiler at run
 time, a second release follows.

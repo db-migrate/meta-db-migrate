@@ -1,3 +1,21 @@
+## 0.8.1 (2026-12-21)
+
+### Features
+
+* **release:** a tarball for aarch64 (arm64) beside the one for x86_64,
+  each built and tested natively on its own architecture; CI runs the
+  database suites and the launcher's drivers on arm64 as well
+
+### Build
+
+* **meta:** built with meta `946da7c` (`wxone/meta:946da7c`, amd64 and
+  arm64) rather than `7fda349`. Since `b83c159` meta hides its runtime's
+  names (`META_INTERNAL`), and the launcher's drivers could no longer reach
+  the runtime inside the launcher; everything is built with `META_INTERNAL`
+  empty now, against the runtime meta ships exported
+  (`libmeta_runtime_exported.a`). A meta that hides it and has no such
+  archive is refused with that reason
+
 ## 0.8.0 (2026-12-12)
 
 What db-migrate-cockroachdb 5.12.0 changed, followed; the ABI stays 2.

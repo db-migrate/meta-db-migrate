@@ -40,7 +40,8 @@ shift 2
 drivers=${*:-pg}
 cc=${CC:-cc}
 # a migration just created is up and down returning 0, and its db unused
-flags="-std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -g ${CFLAGS:-}"
+# META_INTERNAL empty, as libdbmigrate.a's runtime was built (build.sh)
+flags="-std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -g -DMETA_INTERNAL= ${CFLAGS:-}"
 
 if [ -f "$here/build.sh" ]; then
   # a checkout

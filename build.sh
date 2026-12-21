@@ -34,7 +34,10 @@ root=$(CDPATH= cd -- "${META_ROOT:-$here/../../metalanguage}" && pwd)
 meta="$root/meta"
 out="${DBM_BUILD_DIR:-$here/build}"
 cc=${CC:-cc}
-flags="-std=gnu11 -Wall -Wextra -Werror -g ${CFLAGS:-}"
+# META_INTERNAL empty: the runtime is shared - the launcher links it, and the
+# drivers it loads call it there. A meta whose runtime hides its names
+# (b83c159 and later) would leave them unexported; an older one ignores it
+flags="-std=gnu11 -Wall -Wextra -Werror -g -DMETA_INTERNAL= ${CFLAGS:-}"
 
 mkdir -p "$out/lowered" "$out/obj"
 
@@ -143,11 +146,24 @@ rm -rf "$out/obj/runtime"
 mkdir -p "$out/obj/runtime"
 archive=$(echo "$config" | answer runtime-archive)
 
+# a published meta whose runtime hides its names ships it exported as well,
+# beside it: that one, for the reason above
+if [ -n "$archive" ] && grep -q META_INTERNAL "$runtimeInclude/meta_abi.h" 2>/dev/null; then
+  exported="${archive%.a}_exported.a"
+  if [ ! -f "$exported" ]; then
+    echo "$archive hides the runtime's names, and there is no $exported:" >&2
+    echo "the drivers could not call the launcher's runtime. A meta image" >&2
+    echo "from 946da7c on has it." >&2
+    exit 1
+  fi
+  archive=$exported
+fi
+
 if [ -n "$archive" ]; then
   (cd "$out/obj/runtime" && ar x "$archive")
 else
   for source in $(echo "$config" | answer runtime-sources); do
-    $cc -std=gnu11 -O2 -g -fPIC ${CFLAGS:-} -I "$runtimeInclude" \
+    $cc -std=gnu11 -O2 -g -fPIC -DMETA_INTERNAL= ${CFLAGS:-} -I "$runtimeInclude" \
         -c "$source" -o "$out/obj/runtime/$(basename "$source" .c).o"
   done
 fi
