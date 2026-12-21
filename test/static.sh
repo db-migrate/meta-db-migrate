@@ -55,8 +55,12 @@ expect "it builds" 1 "$(grep -c '^built' build.out)"
 # what is left for the host to bring: the C library, its maths and loader
 needs=$(ldd ./app-static | awk '{print $1}' | sed 's/\.so.*//' |
         grep -v '^linux-vdso' | sort | tr '\n' ' ')
-expect "it needs glibc and nothing else" "/lib64/ld-linux-x86-64 libc libm " \
-  "$needs"
+# the loader is the architecture's own
+case $(uname -m) in
+  aarch64) loader=/lib/ld-linux-aarch64 ;;
+  *) loader=/lib64/ld-linux-x86-64 ;;
+esac
+expect "it needs glibc and nothing else" "$loader libc libm " "$needs"
 
 psql -h 127.0.0.1 -p 55432 -U postgres -q \
   -c "drop database if exists static" -c "create database static" \
